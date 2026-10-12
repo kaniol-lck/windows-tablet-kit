@@ -1481,10 +1481,21 @@ public class TouchKeyboard : Form
     }
 
     int noCaretTicks = 0;
+    DateTime lastToggleHandled = DateTime.MinValue;   // 开关去抖：外壳对一次点击可能重试多次
 
     void CaretTick(object s, EventArgs e)
     {
-        if (TipKeyboardCom.PendingToggle) { TipKeyboardCom.PendingToggle = false; ToggleVisible(); }   // 系统触摸键盘按钮 / 第二实例
+        if (TipKeyboardCom.PendingToggle)
+        {
+            TipKeyboardCom.PendingToggle = false;
+            // 去抖：一次点击可能被外壳重试多次（实测 4 秒内 7 次），全部照做会连闪
+            if ((DateTime.Now - lastToggleHandled).TotalMilliseconds >= 900)
+            {
+                lastToggleHandled = DateTime.Now;
+                ToggleVisible();
+            }
+            else Dbg("toggle debounced: " + (DateTime.Now - lastToggleHandled).TotalMilliseconds.ToString("F0") + "ms");
+        }
         if (!autoShow) return;
         if (settling) return;                  // 贴底摆放期间不要弹出来
         try
@@ -2437,6 +2448,14 @@ public class TouchKeyboard : Form
             return;
         }
         LogLaunch(created, "mutex");
+        // 系统自动弹出触摸键盘时，TabSvc 会以 SYSTEM 身份反复把本程序拉起来（已有实例 → second instance）。
+        // 那不是用户在点任务栏按钮，若照旧按"开关"处理，键盘就会莫名弹出（实测 35 分钟内 15 次）。
+        // 用户自己的启动（开机自启 VBS / 开始菜单 / 任务栏按钮）都是用户身份，不受影响。
+        if (!created && (IsSystemUser() || GetArgStatic("-testsystem")))
+        {
+            LogLaunch(false, "ignored-system-reinvoke");
+            return;
+        }
         if (!created)
         {
             // 已有实例在跑：请求它显示/隐藏（与系统触摸键盘按钮同样的开关语义），不再弹提示框
@@ -2537,6 +2556,13 @@ public class TouchKeyboard : Form
                 + "\r\n" + (ex == null ? "(no exception object)" : ex.ToString()) + "\r\n", Encoding.UTF8);
         }
         catch { }
+    }
+
+    // 是否以 SYSTEM（服务）身份运行：TabSvc 自动拉起触摸键盘时就是 SYSTEM 身份
+    static bool IsSystemUser()
+    {
+        try { return string.Equals(Environment.UserName, "SYSTEM", StringComparison.OrdinalIgnoreCase); }
+        catch { return false; }
     }
 
     // 互斥体/命名事件跨用户共享（服务可能先以 SYSTEM 身份拉起），DACL 必须放行 Everyone
