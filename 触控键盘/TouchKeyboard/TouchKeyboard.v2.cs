@@ -351,6 +351,7 @@ public class TouchKeyboard : Form
         else if (GetArg("-show")) startHidden = false;
         else if (autoShow) startHidden = true;      // 自动呼出开启时：默认只驻留托盘，不主动弹窗
         if (GetArg("-ensurehidden")) startHidden = true;   // 开机自启：第一实例也只驻留托盘（登录瞬间系统也会拉起本程序）
+        if (forceHiddenLaunch) startHidden = true;          // /QuitInfo: 拉起 → 只驻留托盘，不主动显示
         InstallMouseHook();
         InstallKbHook();
         if (startHidden && tray != null)
@@ -394,6 +395,16 @@ public class TouchKeyboard : Form
         return false;
     }
     static bool GetArgStatic(string name) { return GetArg(name); }
+
+    // 是否是服务/外壳用 /QuitInfo: 拉起的（TabSvc 的"自动弹出触摸键盘"都带这个参数；
+    // 用户发起——任务栏按钮 / 开始菜单 / 自启 VBS——都不带，2026-11-28 实测）
+    static bool HasQuitInfo()
+    {
+        string[] a = Environment.GetCommandLineArgs();
+        for (int i = 0; i < a.Length; i++)
+            if (a[i].StartsWith("/QuitInfo", StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
 
     // ============================ 设置读写 ============================
     void LoadSettings()
@@ -995,6 +1006,7 @@ public class TouchKeyboard : Form
         b.Tag = role;
         b.FlatStyle = FlatStyle.Flat;
         b.FlatAppearance.BorderSize = 0;
+        b.FlatAppearance.MouseDownBackColor = PressedKeyColor;
         b.TabStop = false;
         b.Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
         b.Size = new Size(role == "layout" ? 116 : (role == "sticky" ? 116 : 92), stripH - 10);
@@ -1194,11 +1206,15 @@ public class TouchKeyboard : Form
                 else if (k.Combo != null) b.BackColor = Color.FromArgb(74, 58, 96);         // 组合键：紫
                 else if (IsArrowVk(k.Vk)) b.BackColor = Color.FromArgb(48, 84, 76);         // 方向键：墨绿
                 else b.BackColor = Color.FromArgb(62, 62, 68);
+                // 按下态是 WinForms 自绘的：不显式指定就会用系统 Control 浅灰，盖掉我们的琥珀色
+                b.FlatAppearance.MouseDownBackColor = PressedKeyColor;
+                b.FlatAppearance.MouseOverBackColor = b.BackColor;      // 悬停不变色（触摸键盘用不到）
                 b.Tag = k;
                 if (k.Vk > 0) { List<Button> vl; if (!vkMap.TryGetValue(k.Vk, out vl)) { vl = new List<Button>(); vkMap[k.Vk] = vl; } vl.Add(b); }
                 baseColors[b] = b.BackColor;
                 b.MouseDown += new MouseEventHandler(KeyDown2);
                 b.MouseUp += new MouseEventHandler(KeyUp2);
+                b.Paint += new PaintEventHandler(delegate(object s2, PaintEventArgs e2) { PaintKeyPress((Button)s2, e2); });   // 按下时的内描边
                 Controls.Add(b);
                 if (k.Latch != null) latchButtons.Add(b);
                 cu += k.W;
@@ -1216,6 +1232,8 @@ public class TouchKeyboard : Form
         KeySpec k = (KeySpec)b.Tag;
         if (k == null) return;
 
+        heldByUser.Add(b);
+        SetKeyPressed(b, true);                  // 按压提示：按下立刻变亮 + 内描边
         if (k.IsClose) { HideKeyboard(true); return; }
         if (k.GoTo != null) { SwitchLayout(k.GoTo); return; }
         if (k.FnToggle) { ToggleFnLayer(); return; }
@@ -1229,6 +1247,7 @@ public class TouchKeyboard : Form
                 else if (k.Latch == "alt") holdAlt = true;
                 else if (k.Latch == "win") holdWin = true;
                 UpdateLatchColors();
+                FlashKey(b);                     // 状态色照旧，但要闪一下让人看到"按到了"
                 return;
             }
             if (k.Latch == "shift") latchShift = !latchShift;
@@ -1236,6 +1255,7 @@ public class TouchKeyboard : Form
             else if (k.Latch == "alt") latchAlt = !latchAlt;
             else if (k.Latch == "win") latchWin = !latchWin;
             UpdateLatchColors();
+            FlashKey(b);
             return;
         }
                 PressKey(k);
@@ -1244,10 +1264,12 @@ public class TouchKeyboard : Form
     // sticky mode 2: release on mouse up; a short tap (<200ms) becomes one-shot
     void KeyUp2(object s, MouseEventArgs e)
     {
-        if (e.Button != MouseButtons.Left || stickyMode != 2) return;
+        if (e.Button != MouseButtons.Left) return;
         Button b = (Button)s;
-        KeySpec k = (KeySpec)b.Tag;
-        if (k == null || k.Latch == null) return;
+        KeySpec k = b.Tag as KeySpec;
+        heldByUser.Remove(b);
+        SetKeyPressed(b, false);                 // 先收按压提示（轻点也保证亮够最小时长）
+        if (stickyMode != 2 || k == null || k.Latch == null) return;
         if (k.Latch == "shift") holdShift = false;
         else if (k.Latch == "ctrl") holdCtrl = false;
         else if (k.Latch == "alt") holdAlt = false;
@@ -1286,6 +1308,8 @@ public class TouchKeyboard : Form
             bool on = (k.Latch == "shift" && (latchShift || holdShift)) || (k.Latch == "ctrl" && (latchCtrl || holdCtrl)) ||
                       (k.Latch == "alt" && (latchAlt || holdAlt)) || (k.Latch == "win" && (latchWin || holdWin));
             b.BackColor = on ? Color.FromArgb(200, 140, 40) : Color.FromArgb(58, 72, 100);
+            b.FlatAppearance.MouseOverBackColor = b.BackColor;
+            b.ForeColor = Color.White;      // 按压提示会把文字压成深色，恢复时必须还原
         }
     }
 
@@ -1326,6 +1350,7 @@ public class TouchKeyboard : Form
     void HideKeyboard(bool byUser)
     {
         manualShow = false;
+        try { ClearPressedKeys(); } catch { }   // 收起时清掉可能残留的按压态
         if (byUser) userClosed = true;
         lastHide = DateTime.Now;
         // ★ 贴底状态下关闭键盘，也要把占位还回去、工作区恢复
@@ -1635,19 +1660,107 @@ public class TouchKeyboard : Form
         catch { }
     }
 
+    // ============================ 按压提示（触摸 / 鼠标 / 实体键共用） ============================
+    // 原来触摸走 KeyDown2 完全不变色（只有已停用的 WM_TOUCH 通路才改底色），实体键高亮也只是换底色，
+    // 轻点时几乎看不出反馈。现在统一成：亮琥珀底 + 深色字 + 2px 内描边，并保证至少亮 MinFlashMs。
+    static readonly Color PressedKeyColor = Color.FromArgb(255, 198, 64);
+    static readonly Color PressedKeyText = Color.FromArgb(26, 26, 26);
+    const int MinFlashMs = 150;
+    HashSet<Button> pressedKeys = new HashSet<Button>();
+    HashSet<Button> heldByUser = new HashSet<Button>();     // 手指/鼠标还按着的键（物理键钩子的释放不能抢它）
+    Dictionary<Button, DateTime> pressAt = new Dictionary<Button, DateTime>();
+    Dictionary<Button, DateTime> restoreAt = new Dictionary<Button, DateTime>();
+    Timer flashTimer = null;
+
+    void SetKeyPressed(Button b, bool down)
+    {
+        if (b == null || b.IsDisposed) return;
+        if (down)
+        {
+            pressAt[b] = DateTime.Now;
+            restoreAt.Remove(b);
+            pressedKeys.Add(b);
+            b.BackColor = PressedKeyColor;
+            b.ForeColor = PressedKeyText;
+            b.Invalidate();
+            return;
+        }
+        if (heldByUser.Contains(b)) return;       // 用户还按着：这次"释放"来自物理键钩子，不能收掉按压态
+        double held = 0;
+        DateTime t0;
+        if (pressAt.TryGetValue(b, out t0)) held = (DateTime.Now - t0).TotalMilliseconds;
+        pressAt.Remove(b);
+        if (held < MinFlashMs)                    // 轻点：先别灭，保证肉眼看得见
+        {
+            restoreAt[b] = DateTime.Now.AddMilliseconds(MinFlashMs - held);
+            EnsureFlashTimer();
+        }
+        else ApplyKeyRest(b);
+    }
+
+    void FlashKey(Button b) { SetKeyPressed(b, true); SetKeyPressed(b, false); }
+
+    void ApplyKeyRest(Button b)
+    {
+        pressedKeys.Remove(b);
+        if (b == null || b.IsDisposed) return;
+        KeySpec k = b.Tag as KeySpec;
+        if (k != null && k.Latch != null) UpdateLatchColors();
+        else { Color c; if (baseColors.TryGetValue(b, out c)) b.BackColor = c; }
+        try { b.FlatAppearance.MouseOverBackColor = b.BackColor; } catch { }
+        b.ForeColor = Color.White;
+        b.Invalidate();
+    }
+
+    void ClearPressedKeys()
+    {
+        restoreAt.Clear();
+        pressAt.Clear();
+        heldByUser.Clear();
+        List<Button> list = new List<Button>(pressedKeys);
+        pressedKeys.Clear();
+        for (int i = 0; i < list.Count; i++) ApplyKeyRest(list[i]);
+    }
+
+    void EnsureFlashTimer()
+    {
+        if (flashTimer != null) return;
+        flashTimer = new Timer();
+        flashTimer.Interval = 30;
+        flashTimer.Tick += new EventHandler(FlashTick);
+        flashTimer.Start();
+    }
+
+    void FlashTick(object s, EventArgs e)
+    {
+        DateTime now = DateTime.Now;
+        List<Button> due = null;
+        foreach (KeyValuePair<Button, DateTime> kv in restoreAt)
+            if (now >= kv.Value) { if (due == null) due = new List<Button>(); due.Add(kv.Key); }
+        if (due != null)
+        {
+            for (int i = 0; i < due.Count; i++) { restoreAt.Remove(due[i]); ApplyKeyRest(due[i]); }
+            return;
+        }
+        if (restoreAt.Count == 0 && flashTimer != null)
+        { flashTimer.Stop(); flashTimer.Dispose(); flashTimer = null; }   // 空闲就停掉，不占定时器
+    }
+
+    // 按下时的内描边：底色 + 高亮边，比单纯变底色更好认
+    void PaintKeyPress(Button b, PaintEventArgs e)
+    {
+        if (!pressedKeys.Contains(b)) return;
+        Rectangle r = b.ClientRectangle;
+        if (r.Width < 8 || r.Height < 8) return;
+        using (Pen p = new Pen(Color.White, 2f))
+            e.Graphics.DrawRectangle(p, 1, 1, r.Width - 3, r.Height - 3);
+    }
+
     void HighlightVk(int vk, bool down)
     {
         List<Button> list;
         if (!vkMap.TryGetValue(vk, out list)) return;
-        for (int i = 0; i < list.Count; i++)
-        {
-            Button b = list[i];
-            if (b == null || b.IsDisposed) continue;
-            KeySpec k = b.Tag as KeySpec;
-            if (down) b.BackColor = Color.FromArgb(238, 176, 70);
-            else if (k != null && k.Latch != null) UpdateLatchColors();
-            else { Color c; if (baseColors.TryGetValue(b, out c)) b.BackColor = c; }
-        }
+        for (int i = 0; i < list.Count; i++) SetKeyPressed(list[i], down);
     }
 
     IntPtr KbHookProc(int nCode, IntPtr wParam, IntPtr lParam)
@@ -1814,7 +1927,7 @@ public class TouchKeyboard : Form
             return;
         }
         PressKey(k);
-        if (b != null) b.BackColor = Color.FromArgb(238, 176, 70);
+        SetKeyPressed(b, true);
     }
 
     void TouchUp(KeySpec k, Button b)
@@ -1824,7 +1937,7 @@ public class TouchKeyboard : Form
             if (stickyMode == 2 && !OtherTouchOwns(k.Latch, b)) { SetHold(k.Latch, false); UpdateLatchColors(); }
             return;
         }
-        if (b != null) { Color c; if (baseColors.TryGetValue(b, out c)) b.BackColor = c; }
+        SetKeyPressed(b, false);
     }
 
     bool OtherTouchOwns(string latch, Button except)
@@ -2505,6 +2618,13 @@ public class TouchKeyboard : Form
             LogLaunch(false, "event-timeout");            // 信号发不出去也不弹框
             return;
         }
+        // 服务/外壳用 /QuitInfo: 拉起（登录时 TabSvc 的"自动弹出触摸键盘"）→ 即使抢到第一实例也只驻留托盘，
+        // 这样登录后不会先闪出来 2~4 秒再被自启 VBS 收起。
+        if (HasQuitInfo() && !GetArgStatic("-show"))
+        {
+            forceHiddenLaunch = true;
+            LogLaunch(created, "hidden-by-quitinfo");
+        }
         StartToggleListener();
         debugLog = GetArgStatic("-debug");
         if (debugLog)
@@ -2527,6 +2647,7 @@ public class TouchKeyboard : Form
     }
 
     // ---- 第二实例 → 第一实例的开关请求（同会话命名事件，无需管理员） ----
+    static bool forceHiddenLaunch = false;   // /QuitInfo: 拉起的第一实例也只驻留托盘（登录时 TabSvc 的自动弹出）
     const string ToggleEventName = "TouchKeyboard_ToggleRequest_v2";
     const string HideEventName = "TouchKeyboard_HideRequest_v2";
     static System.Threading.EventWaitHandle toggleEvent = null;
