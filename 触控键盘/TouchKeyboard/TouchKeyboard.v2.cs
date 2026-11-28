@@ -2448,12 +2448,13 @@ public class TouchKeyboard : Form
             return;
         }
         LogLaunch(created, "mutex");
-        // 系统自动弹出触摸键盘时，TabSvc 会以 SYSTEM 身份反复把本程序拉起来（已有实例 → second instance）。
-        // 那不是用户在点任务栏按钮，若照旧按"开关"处理，键盘就会莫名弹出（实测 35 分钟内 15 次）。
+        // 系统自动弹出触摸键盘时，TabSvc 会以 SYSTEM 身份反复把本程序拉起来（实测 35 分钟内 15 次），
+        // 那不是用户在点任务栏按钮。系统身份拉起一律不显示、不当开关——否则已有实例时它被当成"切换"，
+        // 没有实例时它又变成"第一实例直接显示"，两种情况都会莫名弹出来。
         // 用户自己的启动（开机自启 VBS / 开始菜单 / 任务栏按钮）都是用户身份，不受影响。
-        if (!created && (IsSystemUser() || GetArgStatic("-testsystem")))
+        if (IsSystemUser() || GetArgStatic("-testsystem"))
         {
-            LogLaunch(false, "ignored-system-reinvoke");
+            LogLaunch(created, "ignored-system-launch");
             return;
         }
         if (!created)
