@@ -313,6 +313,7 @@ public class TouchKeyboard : Form
 
         LoadSettings();
         LoadLayouts();
+        KeyPaintHandler = new PaintEventHandler(delegate(object s2, PaintEventArgs e2) { PaintKeyPress((Button)s2, e2); });
 
         Rectangle scrB = ScreenBounds();     // ★ 屏幕尺寸不受 AppBar 占位影响，绝不用 WorkingArea 定初始尺寸
         int w;
@@ -1204,7 +1205,19 @@ public class TouchKeyboard : Form
     void BuildKeys()
     {
         building = true;
-        for (int i = Controls.Count - 1; i >= 0; i--) if (!(Controls[i] is Panel)) Controls.RemoveAt(i);
+        // ★ Controls.RemoveAt 只是把控件从集合里摘掉，不会 Dispose：
+        //   每调整一次尺寸就漏一批 GDI 句柄，而且按压态字典里还留着旧按钮的引用
+        //   （FlashTimer 会继续访问已脱离界面的控件）→ 调整尺寸后渲染错乱。
+        try { ClearPressedKeys(); } catch { }
+        for (int i = Controls.Count - 1; i >= 0; i--)
+        {
+            Control c = Controls[i];
+            if (c is Panel) continue;
+            Controls.RemoveAt(i);
+            Button ob = c as Button;
+            if (ob != null && KeyPaintHandler != null) { try { ob.Paint -= KeyPaintHandler; } catch { } }
+            try { c.Dispose(); } catch { }
+        }
         latchButtons.Clear(); vkMap.Clear(); baseColors.Clear();
 
         int rows = Active.Rows.Count;
@@ -1289,7 +1302,7 @@ public class TouchKeyboard : Form
                 baseColors[b] = b.BackColor;
                 b.MouseDown += new MouseEventHandler(KeyDown2);
                 b.MouseUp += new MouseEventHandler(KeyUp2);
-                b.Paint += new PaintEventHandler(delegate(object s2, PaintEventArgs e2) { PaintKeyPress((Button)s2, e2); });   // 按下时的内描边
+                b.Paint += KeyPaintHandler;   // 按下时的内描边（共享处理器，重建时统一摘掉）
                 Controls.Add(b);
                 if (k.Latch != null) latchButtons.Add(b);
                 cu += k.W;
@@ -1741,6 +1754,7 @@ public class TouchKeyboard : Form
     static readonly Color PressedKeyColor = Color.FromArgb(255, 198, 64);
     static readonly Color PressedKeyText = Color.FromArgb(26, 26, 26);
     const int MinFlashMs = 150;
+    PaintEventHandler KeyPaintHandler;      // 键帽按压描边的共享处理器（重建时要能摘掉）
     HashSet<Button> pressedKeys = new HashSet<Button>();
     HashSet<Button> heldByUser = new HashSet<Button>();     // 手指/鼠标还按着的键（物理键钩子的释放不能抢它）
     Dictionary<Button, DateTime> pressAt = new Dictionary<Button, DateTime>();
@@ -2731,8 +2745,17 @@ public class TouchKeyboard : Form
             // ★ 先把自己开着的那个互斥体句柄关掉：否则本进程在，命名对象就一直续命，
             //   下面"老实例是否已消失"的判断会永远得到 created2=false（2026-11-28 实测踩过）。
             try { if (mtx != null) { mtx.Dispose(); mtx = null; } } catch { }
-            bool wantHide = GetArgStatic("-ensurehidden");
-            string evName = wantHide ? HideEventName : ToggleEventName;
+
+            // -ensurehidden（开机自启）的语义：**确保键盘进程在托盘里活着**，不是"把键盘藏起来"。
+            // 已有实例时什么都不做 —— 否则登录时系统刚把键盘显示出来，VBS 紧跟着一次 request-hide
+            // 就把它藏了，开机后用户以为键盘坏了（2026-11-29 02:24:50 实测就是这个）。
+            if (GetArgStatic("-ensurehidden"))
+            {
+                LogLaunch(false, "ensurehidden-existing-ok");
+                return;
+            }
+
+            string evName = ToggleEventName;           // 只剩普通"切换"语义
             bool sent = false;
             for (int i = 0; i < 15; i++)
             {
@@ -2741,7 +2764,7 @@ public class TouchKeyboard : Form
                     using (System.Threading.EventWaitHandle ev = System.Threading.EventWaitHandle.OpenExisting(evName))
                     {
                         ev.Set();
-                        LogLaunch(false, wantHide ? "request-hide" : "request-toggle");
+                        LogLaunch(false, "request-toggle");
                         sent = true;
                     }
                     if (sent) break;
@@ -2776,11 +2799,9 @@ public class TouchKeyboard : Form
         bool logonFresh = InLogonBootstrapWindow(luid, out sessNote);
         if (HasQuitInfo() && !GetArgStatic("-show"))
         {
-            // ★ 只有"刚登录不久"的那次 /QuitInfo 才算登录自动弹出。
-            // 用户点任务栏触摸键盘按钮时，TabSvc 也会用同样的 /QuitInfo 拉起（实测 12:39~12:41 多次），
-            // 那时候必须正常显示，否则按钮看起来就"失效"了。
-            forceHiddenLaunch = logonFresh;
-            LogLaunch(created, (forceHiddenLaunch ? "hidden-by-quitinfo" : "shown-by-quitinfo") + sessNote);
+            // ★ 不再压住登录那次：以前压住 + 自启 VBS 再发一次隐藏，结果开机后键盘永久藏在托盘里，
+            //   用户以为坏了（2026-11-29 02:24 实测）。现在登录那次正常显示，VBS 也不会再把它藏起来。
+            LogLaunch(created, "shown-by-quitinfo" + sessNote);
         }
         else if (logonFresh) LogLaunch(created, "logon-window" + sessNote);
         StartToggleListener();
