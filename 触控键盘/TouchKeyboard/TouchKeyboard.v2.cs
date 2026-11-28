@@ -132,6 +132,7 @@ public class TouchKeyboard : Form
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GUITHREADINFO gti);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScan(char ch);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
 
     // ---- 全局鼠标点击探测：用于“手动关闭后，等用户再点一次输入框才恢复自动弹出” ----
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
@@ -290,6 +291,10 @@ public class TouchKeyboard : Form
     }
     protected override bool ShowWithoutActivation { get { return true; } }
 
+    // explorer 重启后任务栏会重建并广播 TaskbarCreated；不处理的话键盘还在跑、托盘图标却永久消失。
+    // （清理任务视图那个失效磁贴要重启 explorer，所以必须先把这条补上。）
+    static uint taskbarCreatedMsg = 0;
+
     public TouchKeyboard()
     {
         FormBorderStyle = FormBorderStyle.None;
@@ -345,6 +350,7 @@ public class TouchKeyboard : Form
         if (GetArg("-hidden")) startHidden = true;
         else if (GetArg("-show")) startHidden = false;
         else if (autoShow) startHidden = true;      // 自动呼出开启时：默认只驻留托盘，不主动弹窗
+        if (GetArg("-ensurehidden")) startHidden = true;   // 开机自启：第一实例也只驻留托盘（登录瞬间系统也会拉起本程序）
         InstallMouseHook();
         InstallKbHook();
         if (startHidden && tray != null)
@@ -361,6 +367,7 @@ public class TouchKeyboard : Form
         RefreshTrayText();
 
         try { CoInitializeEx(IntPtr.Zero, 2); } catch { }        // 确保本线程已初始化 COM（注册类工厂要用）
+        try { taskbarCreatedMsg = RegisterWindowMessage("TaskbarCreated"); } catch { }   // explorer 重启后重建托盘图标
         if (GetArg("-comserve")) TipKeyboardCom.Register();      // 默认不注册类工厂：本机无 ProxyStub，跨进程拿不到 ITipInvocation，注册只会招来反复激活
         if (GetArg("-embedding") || GetArg("/embedding"))
         {
@@ -1496,6 +1503,11 @@ public class TouchKeyboard : Form
             }
             else Dbg("toggle debounced: " + (DateTime.Now - lastToggleHandled).TotalMilliseconds.ToString("F0") + "ms");
         }
+        if (PendingHide)                       // -ensurehidden 的第二实例：只要求收起来，不是用户在点开关
+        {
+            PendingHide = false;
+            if (Visible) HideKeyboard(false);  // 不算「用户主动关闭」，不动 userClosed
+        }
         if (!autoShow) return;
         if (settling) return;                  // 贴底摆放期间不要弹出来
         try
@@ -1562,13 +1574,15 @@ public class TouchKeyboard : Form
 
     // ============================ 托盘 ============================
     static NotifyIcon trayStatic = null;
+    static Icon trayIconCache = null;
     public static void HideTrayNow() { try { if (trayStatic != null) trayStatic.Visible = false; } catch { } }
 
     void BuildTray()
     {
         try
         {
-            Icon ic = MakeIcon();
+            if (trayIconCache == null) trayIconCache = MakeIcon();   // 复用：explorer 重启重建托盘时不重复泄漏 HICON
+            Icon ic = trayIconCache;
             tray = new NotifyIcon(); trayStatic = tray;
             tray.Icon = ic;
             tray.Text = "触控键盘";
@@ -2097,6 +2111,14 @@ public class TouchKeyboard : Form
     // ============================ 窗口消息 ============================
     protected override void WndProc(ref Message m)
     {
+        if (taskbarCreatedMsg != 0 && m.Msg == (int)taskbarCreatedMsg)
+        {
+            // explorer 重启后任务栏重建 → 托盘图标必须重新加一遍
+            try { if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; } } catch { }
+            BuildTray();
+            RefreshTrayText();
+            return;
+        }
         if (m.Msg == WM_APPBAR)
         {
             uint code = (uint)m.WParam.ToInt32();
@@ -2200,6 +2222,7 @@ public class TouchKeyboard : Form
     // ============================ 系统触摸键盘按钮 / 第二实例 ============================
     Timer embedGuard = null;                 // -Embedding 拉起时的兜底显示定时器
     bool embedToggleSeen = false;            // 是否已经收到过 Toggle()
+    public static volatile bool PendingHide = false;   // 收到「确保隐藏」请求（-ensurehidden 的第二实例）
 
     [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
 
@@ -2459,14 +2482,20 @@ public class TouchKeyboard : Form
         }
         if (!created)
         {
-            // 已有实例在跑：请求它显示/隐藏（与系统触摸键盘按钮同样的开关语义），不再弹提示框
+            // 已有实例在跑：请求它显示/隐藏（与系统触摸键盘按钮同样的开关语义），不再弹提示框。
+            // 但 -ensurehidden（开机自启）的语义是「确保停在托盘里」，绝不能变成一次「切换」：
+            // 登录瞬间系统会先用用户身份把本程序拉起来并直接显示，自启 VBS 紧跟着再来一次切换，
+            // 就等于「闪一下再关掉」（或反过来把键盘弹出来）。所以它走独立的隐藏事件。
+            bool wantHide = GetArgStatic("-ensurehidden");
+            string evName = wantHide ? HideEventName : ToggleEventName;
             for (int i = 0; i < 15; i++)
             {
                 try
                 {
-                    using (System.Threading.EventWaitHandle ev = System.Threading.EventWaitHandle.OpenExisting(ToggleEventName))
+                    using (System.Threading.EventWaitHandle ev = System.Threading.EventWaitHandle.OpenExisting(evName))
                     {
                         ev.Set();
+                        LogLaunch(false, wantHide ? "request-hide" : "request-toggle");
                         return;
                     }
                 }
@@ -2499,23 +2528,30 @@ public class TouchKeyboard : Form
 
     // ---- 第二实例 → 第一实例的开关请求（同会话命名事件，无需管理员） ----
     const string ToggleEventName = "TouchKeyboard_ToggleRequest_v2";
+    const string HideEventName = "TouchKeyboard_HideRequest_v2";
     static System.Threading.EventWaitHandle toggleEvent = null;
+    static System.Threading.EventWaitHandle hideEvent = null;
 
     static void StartToggleListener()
     {
         try
         {
-            bool eventNew = false;
+            bool eventNew = false, hideNew = false;
             toggleEvent = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, ToggleEventName, out eventNew, WorldAccessibleEvent());
             if (!eventNew) LogLaunch(true, "toggle-event-exists");
+            hideEvent = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, HideEventName, out hideNew, WorldAccessibleEvent());
+            if (!hideNew) LogLaunch(true, "hide-event-exists");
             System.Threading.Thread t = new System.Threading.Thread(delegate()
             {
+                System.Threading.WaitHandle[] hs = new System.Threading.WaitHandle[] { toggleEvent, hideEvent };
                 while (true)
                 {
                     try
                     {
-                        if (!toggleEvent.WaitOne()) break;
-                        TipKeyboardCom.PendingToggle = true;
+                        int idx = System.Threading.WaitHandle.WaitAny(hs);
+                        if (idx == 0) TipKeyboardCom.PendingToggle = true;
+                        else if (idx == 1) PendingHide = true;
+                        else break;
                     }
                     catch { break; }
                 }

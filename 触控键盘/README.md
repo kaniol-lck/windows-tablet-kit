@@ -79,7 +79,7 @@
 |---|---|
 | `TouchKeyboard.v2.cs` | **当前源码，唯一真源**（约 2170 行） |
 | `TouchKeyboard.cs` | 早期版本源码（硬编码 5 排布局、无托盘 / 自动呼出 / 贴底），保留作参考 |
-| `SetAutostart.ps1` | 开机自启安装 / 卸载 / 状态：往启动文件夹写 `TouchKeyboard.vbs`（以 `-hidden` 驻留托盘） |
+| `SetAutostart.ps1` | 开机自启安装 / 卸载 / 状态：往启动文件夹写 `TouchKeyboard.vbs`（以 `-ensurehidden` 驻留托盘） |
 | `开机自启-安装.cmd` / `开机自启-卸载.cmd` | 上面脚本的一键入口，自动提权 |
 
 ## 构建
@@ -105,7 +105,8 @@ Add-Type -TypeDefinition $code -Language CSharp `
 | 参数 | 作用 |
 |---|---|
 | `-show` | 启动即显示 |
-| `-hidden` | 启动即驻留托盘（开机自启用的就是这个） |
+| `-hidden` | 启动即驻留托盘（**只在「自己是第一实例」时有效**；已有实例时会被当成一次「显示/隐藏」切换） |
+| `-ensurehidden` | 开机自启专用：第一实例也只驻留托盘；已有实例时**只发「隐藏」请求**，不会切换成显示 |
 | `-dock` | 启动即贴底 |
 | `-nosnap` | 关闭边缘吸附 |
 | `-auto` | 开启自动呼出（覆盖 ini 里的 `auto`） |

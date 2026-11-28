@@ -1,5 +1,5 @@
 ﻿# SetAutostart.ps1 —— 触控键盘开机自启 安装/卸载/状态
-# 安装：在"当前用户"和"所有用户"启动文件夹各写一个隐藏启动器（-hidden → 只驻留托盘）
+# 安装：在"当前用户"和"所有用户"启动文件夹各写一个隐藏启动器（-ensurehidden → 只驻留托盘，绝不切换显示）
 param([switch]$Install, [switch]$Uninstall, [switch]$Status)
 $ErrorActionPreference = 'Continue'
 $exeDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
@@ -10,7 +10,7 @@ $user   = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
 $name   = 'TouchKeyboard.vbs'
 
 function MakeVbs() {
-    $run = 'sh.Run "' + $exe + ' -hidden", 0, False'
+    $run = 'sh.Run "' + $exe + ' -ensurehidden", 0, False'
     return "' TouchKeyboard autostart (hidden to tray)" + "`r`n" +
            'Set sh = CreateObject("WScript.Shell")' + "`r`n" +
            $run + "`r`n"
