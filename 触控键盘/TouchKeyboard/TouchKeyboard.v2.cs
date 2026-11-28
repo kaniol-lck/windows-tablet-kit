@@ -134,6 +134,7 @@ public class TouchKeyboard : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScan(char ch);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
 
+
     // ---- 全局鼠标点击探测：用于“手动关闭后，等用户再点一次输入框才恢复自动弹出” ----
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -395,6 +396,31 @@ public class TouchKeyboard : Form
         return false;
     }
     static bool GetArgStatic(string name) { return GetArg(name); }
+
+    // 本会话的"登录时刻"：用 explorer.exe 的启动时间近似。
+    // ★ WTSQuerySessionInformation(WTSInfo) 在本机只返回 4 字节、读不到 LogonTime，所以不用它。
+    // explorer 是登录时由 userinit 拉起的，和登录时刻只差一两秒，足够区分"登录自动弹出"与"用户点按钮"。
+    static DateTime SessionLogonTime()
+    {
+        try
+        {
+            int sid = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            DateTime best = DateTime.MinValue;
+            foreach (System.Diagnostics.Process p in System.Diagnostics.Process.GetProcessesByName("explorer"))
+            {
+                try
+                {
+                    if (p.SessionId != sid) continue;
+                    DateTime st = p.StartTime;
+                    if (best == DateTime.MinValue || st < best) best = st;
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+            return best;
+        }
+        catch { return DateTime.MinValue; }
+    }
 
     // 是否是服务/外壳用 /QuitInfo: 拉起的（TabSvc 的"自动弹出触摸键盘"都带这个参数；
     // 用户发起——任务栏按钮 / 开始菜单 / 自启 VBS——都不带，2026-11-28 实测）
@@ -1207,8 +1233,8 @@ public class TouchKeyboard : Form
                 else if (IsArrowVk(k.Vk)) b.BackColor = Color.FromArgb(48, 84, 76);         // 方向键：墨绿
                 else b.BackColor = Color.FromArgb(62, 62, 68);
                 // 按下态是 WinForms 自绘的：不显式指定就会用系统 Control 浅灰，盖掉我们的琥珀色
-                b.FlatAppearance.MouseDownBackColor = PressedKeyColor;
-                b.FlatAppearance.MouseOverBackColor = b.BackColor;      // 悬停不变色（触摸键盘用不到）
+                b.FlatAppearance.MouseDownBackColor = b.BackColor;      // 状态底色统一由 SetKeyPressed 切换
+                b.FlatAppearance.MouseOverBackColor = b.BackColor;
                 b.Tag = k;
                 if (k.Vk > 0) { List<Button> vl; if (!vkMap.TryGetValue(k.Vk, out vl)) { vl = new List<Button>(); vkMap[k.Vk] = vl; } vl.Add(b); }
                 baseColors[b] = b.BackColor;
@@ -1308,7 +1334,7 @@ public class TouchKeyboard : Form
             bool on = (k.Latch == "shift" && (latchShift || holdShift)) || (k.Latch == "ctrl" && (latchCtrl || holdCtrl)) ||
                       (k.Latch == "alt" && (latchAlt || holdAlt)) || (k.Latch == "win" && (latchWin || holdWin));
             b.BackColor = on ? Color.FromArgb(200, 140, 40) : Color.FromArgb(58, 72, 100);
-            b.FlatAppearance.MouseOverBackColor = b.BackColor;
+            try { b.FlatAppearance.MouseOverBackColor = b.BackColor; b.FlatAppearance.MouseDownBackColor = b.BackColor; } catch { }
             b.ForeColor = Color.White;      // 按压提示会把文字压成深色，恢复时必须还原
         }
     }
@@ -1680,9 +1706,13 @@ public class TouchKeyboard : Form
             pressAt[b] = DateTime.Now;
             restoreAt.Remove(b);
             pressedKeys.Add(b);
+            // WinForms 的 Flat 按钮按下/悬停时用 FlatAppearance 里的底色自绘，BackColor 会被忽略；
+            // 触摸（promoted mouse）下到底是 pressed 还是 hot 不好保证 → 三个一起设成琥珀，画出来一定是琥珀。
             b.BackColor = PressedKeyColor;
+            b.FlatAppearance.MouseDownBackColor = PressedKeyColor;
+            b.FlatAppearance.MouseOverBackColor = PressedKeyColor;
             b.ForeColor = PressedKeyText;
-            b.Invalidate();
+            b.Invalidate();                       // 触发 PaintKeyPress 自绘
             return;
         }
         if (heldByUser.Contains(b)) return;       // 用户还按着：这次"释放"来自物理键钩子，不能收掉按压态
@@ -1706,8 +1736,12 @@ public class TouchKeyboard : Form
         if (b == null || b.IsDisposed) return;
         KeySpec k = b.Tag as KeySpec;
         if (k != null && k.Latch != null) UpdateLatchColors();
-        else { Color c; if (baseColors.TryGetValue(b, out c)) b.BackColor = c; }
-        try { b.FlatAppearance.MouseOverBackColor = b.BackColor; } catch { }
+        else
+        {
+            Color c;
+            if (baseColors.TryGetValue(b, out c)) b.BackColor = c;
+            try { b.FlatAppearance.MouseOverBackColor = b.BackColor; b.FlatAppearance.MouseDownBackColor = b.BackColor; } catch { }
+        }
         b.ForeColor = Color.White;
         b.Invalidate();
     }
@@ -1746,12 +1780,46 @@ public class TouchKeyboard : Form
         { flashTimer.Stop(); flashTimer.Dispose(); flashTimer = null; }   // 空闲就停掉，不占定时器
     }
 
-    // 按下时的内描边：底色 + 高亮边，比单纯变底色更好认
+    // 按下态：整个客户区自己铺琥珀 + 深色字 + 白色内描边。
+    // 不依赖 BackColor/FlatAppearance —— WinForms 对 Flat 按钮的 pressed/hot 自绘会把底色换回系统灰，
+    // 触摸（promoted mouse）下尤其不可控，这就是"按下还是灰色"的根因。
     void PaintKeyPress(Button b, PaintEventArgs e)
     {
         if (!pressedKeys.Contains(b)) return;
         Rectangle r = b.ClientRectangle;
         if (r.Width < 8 || r.Height < 8) return;
+        using (SolidBrush bg = new SolidBrush(PressedKeyColor))
+            e.Graphics.FillRectangle(bg, r);
+        KeySpec k = b.Tag as KeySpec;
+        string text = (k != null && k.Shifted.Length > 0) ? k.Text + "|" + k.Shifted : b.Text;
+        if (k != null && k.Shifted.Length > 0)
+        {
+            // 双字键帽：沿用原来的上下两行位置，只是换成深色
+            using (SolidBrush tb = new SolidBrush(PressedKeyText))
+            using (Font f = b.Font)
+            {
+                StringFormat sf = new StringFormat();
+                sf.Alignment = StringAlignment.Near;
+                sf.LineAlignment = StringAlignment.Center;
+                RectangleF top = new RectangleF(6, 2, r.Width - 12, r.Height / 2f);
+                RectangleF bot = new RectangleF(r.Width / 2f, r.Height / 2f - 2, r.Width / 2f - 6, r.Height / 2f);
+                e.Graphics.DrawString(k.Text, f, tb, top, sf);
+                StringFormat sf2 = new StringFormat();
+                sf2.Alignment = StringAlignment.Far;
+                sf2.LineAlignment = StringAlignment.Center;
+                using (Font f2 = KeyFont(k.Shifted, r.Width, r.Height / 2)) e.Graphics.DrawString(k.Shifted, f2, tb, bot, sf2);
+            }
+        }
+        else if (text.Length > 0)
+        {
+            using (SolidBrush tb = new SolidBrush(PressedKeyText))
+            {
+                StringFormat sf = new StringFormat();
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                e.Graphics.DrawString(text, b.Font, tb, new RectangleF(0, 0, r.Width, r.Height), sf);
+            }
+        }
         using (Pen p = new Pen(Color.White, 2f))
             e.Graphics.DrawRectangle(p, 1, 1, r.Width - 3, r.Height - 3);
     }
@@ -2622,8 +2690,14 @@ public class TouchKeyboard : Form
         // 这样登录后不会先闪出来 2~4 秒再被自启 VBS 收起。
         if (HasQuitInfo() && !GetArgStatic("-show"))
         {
-            forceHiddenLaunch = true;
-            LogLaunch(created, "hidden-by-quitinfo");
+            // ★ 只有"刚登录不久"的那次 /QuitInfo 才算登录自动弹出。
+            // 用户点任务栏触摸键盘按钮时，TabSvc 也会用同样的 /QuitInfo 拉起（实测 12:39~12:41 多次），
+            // 那时候必须正常显示，否则按钮看起来就"失效"了。
+            DateTime logon = SessionLogonTime();
+            double age = (logon == DateTime.MinValue) ? -1 : (DateTime.Now - logon).TotalSeconds;
+            forceHiddenLaunch = (age >= 0 && age < 120);        // 登录后 2 分钟内 → 只驻留托盘
+            LogLaunch(created, (forceHiddenLaunch ? "hidden-by-quitinfo" : "shown-by-quitinfo")
+                + (age >= 0 ? (":logon-age=" + (int)age + "s") : ":logon-age=unknown(explorer not found)"));
         }
         StartToggleListener();
         debugLog = GetArgStatic("-debug");
