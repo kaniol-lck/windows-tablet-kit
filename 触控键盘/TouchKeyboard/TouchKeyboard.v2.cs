@@ -133,6 +133,10 @@ public class TouchKeyboard : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScan(char ch);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr tok, int cls, IntPtr buf, int len, out int ret);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
 
 
     // ---- 全局鼠标点击探测：用于“手动关闭后，等用户再点一次输入框才恢复自动弹出” ----
@@ -397,29 +401,73 @@ public class TouchKeyboard : Form
     }
     static bool GetArgStatic(string name) { return GetArg(name); }
 
-    // 本会话的"登录时刻"：用 explorer.exe 的启动时间近似。
-    // ★ WTSQuerySessionInformation(WTSInfo) 在本机只返回 4 字节、读不到 LogonTime，所以不用它。
-    // explorer 是登录时由 userinit 拉起的，和登录时刻只差一两秒，足够区分"登录自动弹出"与"用户点按钮"。
-    static DateTime SessionLogonTime()
+    // ============================ 登录会话判定 ============================
+    // 目标：只在「登录那一刻系统自动弹出触摸键盘」时压住不显示；用户点任务栏按钮时必须显示。
+    // 两者命令行完全一样（都带 /QuitInfo:），所以只能用"这是不是本次登录的头两分钟"来区分。
+    // ★ 不能用 explorer 的启动时间：本机 14:31 就重启过 explorer，一重启就会被误判成"刚登录"。
+    // 用登录会话的 AuthenticationId（LUID）：每次登录唯一，explorer 重启/解锁都不会变。
+    // 首次在某 LUID 下启动时写一份 stamp（含 freshUntil=+120s），之后同一 LUID 的启动都看这个时间窗。
+    const string SessionStampName = "kb-session.stamp";
+
+    static long TokenLogonLuid()
     {
+        IntPtr tok = IntPtr.Zero;
+        IntPtr buf = IntPtr.Zero;
         try
         {
-            int sid = System.Diagnostics.Process.GetCurrentProcess().SessionId;
-            DateTime best = DateTime.MinValue;
-            foreach (System.Diagnostics.Process p in System.Diagnostics.Process.GetProcessesByName("explorer"))
+            if (!OpenProcessToken(GetCurrentProcess(), 0x0008, out tok)) return 0;   // TOKEN_QUERY
+            int ret = 0;
+            buf = Marshal.AllocHGlobal(256);
+            if (!GetTokenInformation(tok, 10, buf, 256, out ret)) return 0;          // 10 = TokenStatistics
+            return Marshal.ReadInt64(buf, 8);                                        // TOKEN_STATISTICS.AuthenticationId
+        }
+        catch { return 0; }
+        finally
+        {
+            if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            if (tok != IntPtr.Zero) CloseHandle(tok);
+        }
+    }
+
+    // 返回 true = 现在仍处在"登录后的头 2 分钟"窗口里
+    static bool InLogonBootstrapWindow(long luid, out string note)
+    {
+        note = "";
+        try
+        {
+            string path = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), SessionStampName);
+            long stampLuid = 0;
+            DateTime freshUntil = DateTime.MinValue;
+            if (File.Exists(path))
             {
+                foreach (string line in File.ReadAllLines(path))
+                {
+                    int p = line.IndexOf('=');
+                    if (p <= 0) continue;
+                    string k = line.Substring(0, p).Trim().ToLower();
+                    string v = line.Substring(p + 1).Trim();
+                    if (k == "luid") { long t; if (long.TryParse(v, out t)) stampLuid = t; }
+                    else if (k == "freshuntil") { DateTime t; if (DateTime.TryParse(v, out t)) freshUntil = t; }
+                }
+            }
+            // ★ 只有「登录会话换了」才算新登录。窗口过期不重开——否则每次点按钮都会重开一次 2 分钟窗口，
+            //   按钮就永远被压住（2026-11-28 14:36 实测踩过这个坑）。
+            bool newLogon = (luid != 0) && ((stampLuid != luid) || !File.Exists(path));
+            if (newLogon)
+            {
+                freshUntil = DateTime.Now.AddSeconds(120);
                 try
                 {
-                    if (p.SessionId != sid) continue;
-                    DateTime st = p.StartTime;
-                    if (best == DateTime.MinValue || st < best) best = st;
+                    File.WriteAllText(path, "luid=" + luid + "\r\nfreshuntil=" + freshUntil.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n", Encoding.UTF8);
                 }
                 catch { }
-                finally { p.Dispose(); }
+                note = ":new-session";
             }
-            return best;
+            else note = (luid == 0) ? ":luid-unavailable" : ":same-session";
+            note += ":fresh=" + (DateTime.Now < freshUntil ? "1" : "0");
+            return luid != 0 && DateTime.Now < freshUntil;
         }
-        catch { return DateTime.MinValue; }
+        catch (Exception ex) { note = ":stamp-error(" + ex.GetType().Name + ")"; return false; }   // 出错就放行 → 宁可不压，保证按钮可用
     }
 
     // 是否是服务/外壳用 /QuitInfo: 拉起的（TabSvc 的"自动弹出触摸键盘"都带这个参数；
@@ -2689,17 +2737,19 @@ public class TouchKeyboard : Form
         }
         // 服务/外壳用 /QuitInfo: 拉起（登录时 TabSvc 的"自动弹出触摸键盘"）→ 即使抢到第一实例也只驻留托盘，
         // 这样登录后不会先闪出来 2~4 秒再被自启 VBS 收起。
+        // 登录会话登记：任何启动途径都先过一遍，保证"登录后 2 分钟窗口"只在真正的新登录时打开。
+        string sessNote;
+        long luid = TokenLogonLuid();
+        bool logonFresh = InLogonBootstrapWindow(luid, out sessNote);
         if (HasQuitInfo() && !GetArgStatic("-show"))
         {
             // ★ 只有"刚登录不久"的那次 /QuitInfo 才算登录自动弹出。
             // 用户点任务栏触摸键盘按钮时，TabSvc 也会用同样的 /QuitInfo 拉起（实测 12:39~12:41 多次），
             // 那时候必须正常显示，否则按钮看起来就"失效"了。
-            DateTime logon = SessionLogonTime();
-            double age = (logon == DateTime.MinValue) ? -1 : (DateTime.Now - logon).TotalSeconds;
-            forceHiddenLaunch = (age >= 0 && age < 120);        // 登录后 2 分钟内 → 只驻留托盘
-            LogLaunch(created, (forceHiddenLaunch ? "hidden-by-quitinfo" : "shown-by-quitinfo")
-                + (age >= 0 ? (":logon-age=" + (int)age + "s") : ":logon-age=unknown(explorer not found)"));
+            forceHiddenLaunch = logonFresh;
+            LogLaunch(created, (forceHiddenLaunch ? "hidden-by-quitinfo" : "shown-by-quitinfo") + sessNote);
         }
+        else if (logonFresh) LogLaunch(created, "logon-window" + sessNote);
         StartToggleListener();
         debugLog = GetArgStatic("-debug");
         if (debugLog)
