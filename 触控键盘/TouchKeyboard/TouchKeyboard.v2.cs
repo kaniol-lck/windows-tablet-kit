@@ -357,6 +357,7 @@ public class TouchKeyboard : Form
         else if (autoShow) startHidden = true;      // 自动呼出开启时：默认只驻留托盘，不主动弹窗
         if (GetArg("-ensurehidden")) startHidden = true;   // 开机自启：第一实例也只驻留托盘（登录瞬间系统也会拉起本程序）
         if (forceHiddenLaunch) startHidden = true;          // /QuitInfo: 拉起 → 只驻留托盘，不主动显示
+        if (forceShowLaunch) startHidden = false;           // 第二实例接管：用户点的按钮，必须显示
         InstallMouseHook();
         InstallKbHook();
         if (startHidden && tray != null)
@@ -2341,6 +2342,16 @@ public class TouchKeyboard : Form
     // ============================ 窗口消息 ============================
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == 0x0010)            // WM_CLOSE：有人要关我们（Application.Run 会因此返回 → 进程退出）
+        {
+            exitPath = "wm-close";
+            LogLaunch(true, "exit-wm-close");
+        }
+        else if (m.Msg == 0x0011)       // WM_QUERYENDSESSION：注销/关机
+        {
+            exitPath = "wm-queryendsession";
+            LogLaunch(true, "exit-queryendsession");
+        }
         if (taskbarCreatedMsg != 0 && m.Msg == (int)taskbarCreatedMsg)
         {
             // explorer 重启后任务栏重建 → 托盘图标必须重新加一遍
@@ -2440,6 +2451,7 @@ public class TouchKeyboard : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        try { LogLaunch(true, "form-closing:" + e.CloseReason + "/" + exitPath); } catch { }
         try { if (!dockBottom) restoreBounds = Bounds; SaveSettings(); } catch { }
         try { HidePreview(); } catch { }
         try { UnregisterAppBar(); RestoreWorkArea(false); } catch { }
@@ -2716,8 +2728,12 @@ public class TouchKeyboard : Form
             // 但 -ensurehidden（开机自启）的语义是「确保停在托盘里」，绝不能变成一次「切换」：
             // 登录瞬间系统会先用用户身份把本程序拉起来并直接显示，自启 VBS 紧跟着再来一次切换，
             // 就等于「闪一下再关掉」（或反过来把键盘弹出来）。所以它走独立的隐藏事件。
+            // ★ 先把自己开着的那个互斥体句柄关掉：否则本进程在，命名对象就一直续命，
+            //   下面"老实例是否已消失"的判断会永远得到 created2=false（2026-11-28 实测踩过）。
+            try { if (mtx != null) { mtx.Dispose(); mtx = null; } } catch { }
             bool wantHide = GetArgStatic("-ensurehidden");
             string evName = wantHide ? HideEventName : ToggleEventName;
+            bool sent = false;
             for (int i = 0; i < 15; i++)
             {
                 try
@@ -2726,14 +2742,31 @@ public class TouchKeyboard : Form
                     {
                         ev.Set();
                         LogLaunch(false, wantHide ? "request-hide" : "request-toggle");
-                        return;
+                        sent = true;
                     }
+                    if (sent) break;
                 }
                 catch (System.Threading.WaitHandleCannotBeOpenedException) { System.Threading.Thread.Sleep(100); }
                 catch (Exception ex) { LogLaunch(false, "event-open-failed:" + ex.GetType().Name); return; }
             }
-            LogLaunch(false, "event-timeout");            // 信号发不出去也不弹框
-            return;
+            if (!sent) { LogLaunch(false, "event-timeout"); return; }   // 信号发不出去也不弹框
+
+            // ★ 兜底：请求发出去之后，如果那个实例正好在退出（实测 14:39 出现过：点了没反应），
+            //   这次点击就白按了。等 1.2 秒再试建一次互斥体——能建出来就说明老实例真没了 → 自己接管并显示。
+            System.Threading.Thread.Sleep(1200);
+            bool created2 = false;
+            System.Threading.Mutex m2 = null;
+            try { m2 = new System.Threading.Mutex(true, "TouchKeyboard_SingleInstance", out created2, WorldAccessibleMutex()); }
+            catch { created2 = false; }
+            if (!created2)
+            {
+                if (m2 != null) m2.Dispose();
+                return;                                   // 老实例还活着，按"切换"语义结束
+            }
+            mtx = m2;
+            created = true;
+            forceShowLaunch = true;                       // 用户是点按钮来的 → 接管后直接显示
+            LogLaunch(true, "takeover-after-request");
         }
         // 服务/外壳用 /QuitInfo: 拉起（登录时 TabSvc 的"自动弹出触摸键盘"）→ 即使抢到第一实例也只驻留托盘，
         // 这样登录后不会先闪出来 2~4 秒再被自启 VBS 收起。
@@ -2766,13 +2799,15 @@ public class TouchKeyboard : Form
         Application.SetCompatibleTextRenderingDefault(false);
         Application.ThreadException += delegate(object s, System.Threading.ThreadExceptionEventArgs e) { LogCrash("ThreadException", e.Exception); HideTrayNow(); };
         AppDomain.CurrentDomain.ProcessExit += delegate(object s, EventArgs e) { HideTrayNow(); };
-        Application.ApplicationExit += delegate(object s, EventArgs e) { HideTrayNow(); };
+        Application.ApplicationExit += delegate(object s, EventArgs e) { HideTrayNow(); LogLaunch(true, "app-exit:" + exitPath); };
         Application.Run(new TouchKeyboard());
         GC.KeepAlive(mtx);
     }
 
     // ---- 第二实例 → 第一实例的开关请求（同会话命名事件，无需管理员） ----
     static bool forceHiddenLaunch = false;   // /QuitInfo: 拉起的第一实例也只驻留托盘（登录时 TabSvc 的自动弹出）
+    static bool forceShowLaunch = false;     // 第二实例发现老实例已消失 → 接管并显示
+    static string exitPath = "?";            // 退出原因（wm-close / tray-exit / …），写进 kb-launch.log 备查
     const string ToggleEventName = "TouchKeyboard_ToggleRequest_v2";
     const string HideEventName = "TouchKeyboard_HideRequest_v2";
     static System.Threading.EventWaitHandle toggleEvent = null;
