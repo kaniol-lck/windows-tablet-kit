@@ -1795,16 +1795,17 @@ public class TouchKeyboard : Form
         if (k != null && k.Shifted.Length > 0)
         {
             // 双字键帽：沿用原来的上下两行位置，只是换成深色
+            // ★ 绝对不要 using(b.Font)：那是控件自己的字体对象，Dispose 之后这个键就再也画不出来，
+            //   WinForms 会用「白底红叉」占位（2026-11-28 实测就是这个红叉的来源）。
             using (SolidBrush tb = new SolidBrush(PressedKeyText))
-            using (Font f = b.Font)
+            using (StringFormat sf = new StringFormat())
+            using (StringFormat sf2 = new StringFormat())
             {
-                StringFormat sf = new StringFormat();
                 sf.Alignment = StringAlignment.Near;
                 sf.LineAlignment = StringAlignment.Center;
                 RectangleF top = new RectangleF(6, 2, r.Width - 12, r.Height / 2f);
                 RectangleF bot = new RectangleF(r.Width / 2f, r.Height / 2f - 2, r.Width / 2f - 6, r.Height / 2f);
-                e.Graphics.DrawString(k.Text, f, tb, top, sf);
-                StringFormat sf2 = new StringFormat();
+                e.Graphics.DrawString(k.Text, b.Font, tb, top, sf);
                 sf2.Alignment = StringAlignment.Far;
                 sf2.LineAlignment = StringAlignment.Center;
                 using (Font f2 = KeyFont(k.Shifted, r.Width, r.Height / 2)) e.Graphics.DrawString(k.Shifted, f2, tb, bot, sf2);
@@ -1813,8 +1814,8 @@ public class TouchKeyboard : Form
         else if (text.Length > 0)
         {
             using (SolidBrush tb = new SolidBrush(PressedKeyText))
+            using (StringFormat sf = new StringFormat())
             {
-                StringFormat sf = new StringFormat();
                 sf.Alignment = StringAlignment.Center;
                 sf.LineAlignment = StringAlignment.Center;
                 e.Graphics.DrawString(text, b.Font, tb, new RectangleF(0, 0, r.Width, r.Height), sf);
