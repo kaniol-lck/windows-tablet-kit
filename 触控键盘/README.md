@@ -107,6 +107,7 @@ Add-Type -TypeDefinition $code -Language CSharp `
 | `-show` | 启动即显示 |
 | `-hidden` | 启动即驻留托盘（**只在「自己是第一实例」时有效**；已有实例时会被当成一次「显示/隐藏」切换） |
 | `-ensurehidden` | 开机自启专用：第一实例也只驻留托盘；已有实例时**只发「隐藏」请求**，不会切换成显示 |
+| （自动）`/QuitInfo:` | 服务/外壳拉起（登录时 TabSvc 的自动弹出）→ **即使抢到第一实例也只驻留托盘**；日志记 `hidden-by-quitinfo` |
 | `-dock` | 启动即贴底 |
 | `-nosnap` | 关闭边缘吸附 |
 | `-auto` | 开启自动呼出（覆盖 ini 里的 `auto`） |
